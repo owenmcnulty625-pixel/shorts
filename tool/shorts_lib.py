@@ -35,6 +35,7 @@ class Frame:
         self.aberr = 0.0      # chromatic aberration px
         self.grain = 3.5
         self.dark = 1.0       # global brightness multiplier
+        self.nocut = False    # True: no punch-zoom/flash at scene starts (continuous scenes)
 
     # --- drawing helpers (coordinates in 720x1280 space; colors RGB 0-255) ---
     def glow(self, cx, cy, r, col, k=1.0):
@@ -109,7 +110,7 @@ def ImageFilter_blur(r):
 
 def finish(fr, u):
     img = fr.img * fr.dark
-    z = 1 + fr.punch + 0.07 * math.exp(-u * 10)
+    z = 1 + fr.punch + (0 if fr.nocut else 0.07 * math.exp(-u * 10))
     sx = (_rng.random() - .5) * 2 * fr.shake; sy = (_rng.random() - .5) * 2 * fr.shake
     M = cv2.getRotationMatrix2D((W / 2, H / 2), fr.tilt, z); M[0, 2] += sx; M[1, 2] += sy
     img = cv2.warpAffine(img, M, (W, H), borderMode=cv2.BORDER_REFLECT)
@@ -118,7 +119,7 @@ def finish(fr, u):
         img[..., 0] = np.roll(img[..., 0], a, 1); img[..., 2] = np.roll(img[..., 2], -a, 1)
     img = img * _vig
     img += _rng.normal(0, fr.grain, (H, W, 1)).astype(np.float32)
-    img += fr.flash * 255 + 255 * 0.22 * math.exp(-u * 18)
+    img += fr.flash * 255 + (0 if fr.nocut else 255 * 0.22 * math.exp(-u * 18))
     out = np.clip(img, 0, 255).astype(np.uint8)
     out = cv2.resize(out, (OW, OH), interpolation=cv2.INTER_CUBIC)
     return _overlay_text(out, fr.texts)
@@ -154,6 +155,22 @@ def sfx(kind, d=1.0, f=0):
         return np.sin(2 * np.pi * 1800 * t) * np.exp(-t * 90) * 0.5
     if kind == 'whisper':
         return _lp(_hp(r.normal(0, 1, n), 1500), 6000) * np.sin(np.pi * np.clip(t / d, 0, 1)) * 0.25
+    if kind == 'boing':
+        fr_ = 260 + 520 * np.clip(t / 0.18, 0, 1) ** 0.6
+        return np.sin(2 * np.pi * np.cumsum(fr_) / SR) * np.exp(-t * 7) * 0.5
+    if kind == 'pop':
+        return np.sin(2 * np.pi * np.cumsum(220 * np.exp(-t * 30) + 90) / SR) * np.exp(-t * 22) * 0.7
+    if kind == 'ding':
+        return (np.sin(2 * np.pi * 1568 * t) + 0.4 * np.sin(2 * np.pi * 2349 * t)) * np.exp(-t * 3.5) * 0.4
+    if kind == 'wobble':
+        fr_ = 700 - 380 * np.clip(t / d, 0, 1) + 40 * np.sin(2 * np.pi * 14 * t)
+        return np.sin(2 * np.pi * np.cumsum(fr_) / SR) * np.exp(-t * 2.5) * 0.35
+    if kind == 'fanfare':
+        x = np.zeros(n)
+        for i, fq in enumerate([523.3, 659.3, 784, 1046.5]):
+            o = int(i * 0.11 * SR); tt = t[:max(0, n - o)]
+            x[o:] += (np.sign(np.sin(2 * np.pi * fq * tt)) * 0.18 + np.sin(2 * np.pi * fq * tt) * 0.2) * np.exp(-tt * 3)
+        return x
     if kind == 'sting':  # horror violin-ish screech
         fr_ = 900 + 500 * np.sin(2 * np.pi * 6 * t) + 600 * (t / d)
         return np.sign(np.sin(2 * np.pi * np.cumsum(fr_) / SR)) * 0.12 * np.exp(-t * 2)
@@ -187,6 +204,15 @@ def music(dur, mood='dark', seed=0):
             i = int(b * SR); th = _t(0.9)[:max(0, min(int(0.9 * SR), n - i))]
             fq = notes[k % len(notes)]
             out[i:i + len(th)] += (np.sin(2 * np.pi * fq * th) + 0.3 * np.sin(2 * np.pi * 2 * fq * th)) * np.exp(-th * 4) * 0.07
+    elif mood == 'fun':
+        beat = 0.5; notes = [261.6, 329.6, 392, 523.3, 392, 329.6, 440, 349.2]
+        for k, b in enumerate(np.arange(0, dur, beat / 2)):
+            i = int(b * SR); th = _t(0.4)[:max(0, min(int(0.4 * SR), n - i))]
+            fq = notes[k % len(notes)]
+            out[i:i + len(th)] += (np.sin(2 * np.pi * fq * th) + 0.35 * np.sin(2 * np.pi * 2 * fq * th)) * np.exp(-th * 9) * 0.09
+        for k, b in enumerate(np.arange(0, dur, beat)):
+            i = int(b * SR); th = _t(0.25)[:max(0, min(int(0.25 * SR), n - i))]
+            out[i:i + len(th)] += np.sin(2 * np.pi * (65.4 if k % 4 < 2 else 87.3) * th) * np.exp(-th * 7) * 0.35
     else:  # hype
         bpm = 112; beat = 60 / bpm
         for k, b in enumerate(np.arange(0, dur, beat)):
@@ -231,11 +257,12 @@ def ass_file(path, sentences, starts, durs, pause=0.22):
     open(path, 'w').write('\n'.join(L))
 
 
-def build(lines, out_path, mood='dark', voice='am_michael', speed=0.98, lead=0.5, tail=1.2, fx=None, music_gain=0.30):
+def build(lines, out_path, mood='dark', voice='am_michael', speed=0.98, lead=0.5, tail=1.2, fx=None, music_gain=0.30, segs=None, whoosh=True, fps=None):
     """lines: list of dict(text=..., scene=fn, sfx=[(kind, offset_s, dur_s)] optional).
     fx: optional global events list [(kind, time_s, dur_s)]. Writes mp4 to out_path. Returns duration."""
     sents = [l['text'] for l in lines]
-    segs = tts(sents, voice, speed)
+    segs = segs or tts(sents, voice, speed)
+    fps = fps or FPS
     durs = [len(s) / SR for s in segs]
     starts = []; t = lead
     for d in durs: starts.append(t); t += d
@@ -252,21 +279,21 @@ def build(lines, out_path, mood='dark', voice='am_michael', speed=0.98, lead=0.5
         i = int(at * SR)
         if i < n: sf_[i:i + len(x)] += x[:max(0, n - i)][:len(x)]
     for s0, ln in zip(starts, lines):
-        add(sfx('whoosh', 0.45), max(0, s0 - 0.12))
+        if whoosh: add(sfx('whoosh', 0.45), max(0, s0 - 0.12))
         for k, off, d in ln.get('sfx', []): add(sfx(k, d), s0 + off)
     for k, at, d in (fx or []): add(sfx(k, d), at)
     mix = voice_t * 1.0 + mus * music_gain * duck + sf_ * 0.8
     mix = np.tanh(mix * 0.9) / np.tanh(0.9)
     wavp = out_path + '.wav'; sf.write(wavp, mix.astype(np.float32), SR)
     assp = out_path + '.ass'; ass_file(assp, sents, starts, durs)
-    cmd = ['ffmpeg', '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{OW}x{OH}', '-r', str(FPS), '-i', '-',
+    cmd = ['ffmpeg', '-y', '-loglevel', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{OW}x{OH}', '-r', str(fps), '-i', '-',
            '-i', wavp, '-vf', f'ass={assp}', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '27', '-pix_fmt', 'yuv420p',
            '-c:a', 'aac', '-b:a', '160k', '-af', 'loudnorm=I=-14:TP=-1.5', '-t', f'{total:.2f}', out_path]
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE)
     bounds = [0.0] + starts[1:] + [total + 1]
-    nf = int(total * FPS)
+    nf = int(total * fps)
     for f in range(nf):
-        T = f / FPS
+        T = f / fps
         idx = max(i for i in range(len(lines)) if bounds[i] <= T)
         u = T - bounds[idx]; d = bounds[idx + 1] - bounds[idx]
         fr = Frame()
